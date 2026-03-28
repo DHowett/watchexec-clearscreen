@@ -170,17 +170,6 @@ pub enum ClearScreen {
 	/// Does nothing on non-Windows targets.
 	WindowsVt,
 
-	/// Sets the Windows Console to support VT escapes and prints the clear sequence.
-	///
-	/// This runs [`WindowsVt`][ClearScreen::WindowsVt] and [`XtermClear`][ClearScreen::XtermClear],
-	/// in this order. This is described here:
-	/// https://docs.microsoft.com/en-us/windows/console/clearing-the-screen#example-1 as the
-	/// recommended clearing method for all new development, although we also reset the cursor
-	/// position.
-	///
-	/// While `WindowsVt` will do nothing on non-Windows targets, `XtermClear` will still run.
-	WindowsVtClear,
-
 	/// Uses Windows Console function to scroll the screen buffer and fill it with white space.
 	///
 	/// - Scrolls up one screenful
@@ -192,7 +181,6 @@ pub enum ClearScreen {
 	/// as the equivalent to CMD.EXE's `cls` command.
 	///
 	/// Does nothing on non-Windows targets.
-	#[cfg(feature = "windows-console")]
 	WindowsConsoleClear,
 
 	/// Uses Windows Console function to blank the screen state.
@@ -344,10 +332,8 @@ impl Default for ClearScreen {
 		let term = term.as_ref();
 
 		if cfg!(windows) {
-			return if is_microsoft_terminal() {
+			if is_windows_10() {
 				Self::XtermClear
-			} else if is_windows_10() {
-				Self::WindowsVtClear
 			} else if term.is_some() && varfull("TERMINFO") {
 				Self::Terminfo
 			} else if term.is_some() && which("tput").is_ok() {
@@ -426,6 +412,17 @@ const CSI: &[u8] = b"\x1b[";
 const RIS: &[u8] = b"c";
 
 impl ClearScreen {
+	/// Sets the Windows Console to support VT escapes and prints the clear sequence.
+	///
+	/// This runs [`WindowsVt`][ClearScreen::WindowsVt] and [`XtermClear`][ClearScreen::XtermClear],
+	/// in this order. This is described here:
+	/// https://docs.microsoft.com/en-us/windows/console/clearing-the-screen#example-1 as the
+	/// recommended clearing method for all new development, although we also reset the cursor
+	/// position.
+	///
+	/// While `WindowsVt` will do nothing on non-Windows targets, `XtermClear` will still run.
+	pub const WindowsVtClear: ClearScreen = ClearScreen::XtermClear;
+
 	/// Performs the clearing action, printing to stdout.
 	pub fn clear(self) -> Result<(), Error> {
 		let mut stdout = io::stdout();
@@ -440,6 +437,9 @@ impl ClearScreen {
 	///
 	/// For normal use, prefer [`clear()`].
 	pub fn clear_to(self, mut w: &mut impl Write) -> Result<(), Error> {
+		// On Windows, enable VT processing for the duration
+		let vt = win::vt();
+
 		match self {
 			Self::Terminfo => {
 				let info = Database::from_env()?;
@@ -527,6 +527,11 @@ impl ClearScreen {
 				}
 			}
 			Self::XtermClear => {
+				#[cfg(target_os = "windows")]
+				if !vt.is_ok() {
+					return Self::WindowsConsoleClear.clear_to(w);
+				}
+
 				const CURSOR_HOME: &[u8] = b"H";
 				const ERASE_SCREEN: &[u8] = b"2J";
 				const ERASE_SCROLLBACK: &[u8] = b"3J";
@@ -543,6 +548,11 @@ impl ClearScreen {
 				w.flush()?;
 			}
 			Self::XtermReset => {
+				#[cfg(target_os = "windows")]
+				if !vt.is_ok() {
+					return Self::WindowsConsoleClear.clear_to(w);
+				}
+
 				const STR: &[u8] = b"!p";
 				const RESET_WIDTH_AND_SCROLL: &[u8] = b"?3;4l";
 				const RESET_REPLACE: &[u8] = b"4l";
@@ -587,13 +597,10 @@ impl ClearScreen {
 					return Err(Error::Command("cls", status));
 				}
 			}
-			Self::WindowsVt => win::vt()?,
-			Self::WindowsVtClear => {
-				let vtres = win::vt();
-				Self::XtermClear.clear_to(w)?;
-				vtres?;
+			Self::WindowsVt => {
+				#[cfg(target_os = "windows")]
+				vt?.release(); // we turned VT on, so just leave it on
 			}
-			#[cfg(feature = "windows-console")]
 			Self::WindowsConsoleClear => win::clear()?,
 			#[cfg(feature = "windows-console")]
 			Self::WindowsConsoleBlank => win::blank()?,
@@ -628,7 +635,7 @@ pub fn clear() -> Result<(), Error> {
 /// on for other purposes, as it makes no guarantees of reliable detection, and its internal
 /// behaviour may change without notice.
 pub fn is_microsoft_terminal() -> bool {
-	env::var("WT_SESSION").is_ok()
+	win::is_windows_10()
 }
 
 /// Detects Windows ≥10.
@@ -847,22 +854,12 @@ mod win {
 	use std::{io, mem::size_of, ptr};
 
 	use windows_sys::Win32::Foundation::{FALSE, HANDLE, INVALID_HANDLE_VALUE};
-	use windows_sys::Win32::NetworkManagement::NetManagement::{
-		NetApiBufferAllocate, NetApiBufferFree, NetServerGetInfo, NetWkstaGetInfo,
-		MAJOR_VERSION_MASK, SERVER_INFO_101, SV_PLATFORM_ID_NT, WKSTA_INFO_100,
-	};
 	use windows_sys::Win32::System::Console::{
 		GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_ECHO_INPUT,
 		ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
 		STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 	};
-	use windows_sys::Win32::System::SystemInformation::{
-		VerSetConditionMask, VerifyVersionInfoW, OSVERSIONINFOEXW, VER_MAJORVERSION,
-		VER_MINORVERSION, VER_SERVICEPACKMAJOR,
-	};
-	use windows_sys::Win32::System::SystemServices::VER_GREATER_EQUAL;
 
-	#[cfg(feature = "windows-console")]
 	use windows_sys::Win32::System::Console::{
 		FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleScreenBufferInfo,
 		ScrollConsoleScreenBufferW, SetConsoleCursorPosition, CHAR_INFO, CHAR_INFO_0,
@@ -887,7 +884,6 @@ mod win {
 		}
 	}
 
-	#[cfg(feature = "windows-console")]
 	fn buffer_info(console: HANDLE) -> Result<CONSOLE_SCREEN_BUFFER_INFO, Error> {
 		// SAFETY: `console` is a valid handle obtained from GetStdHandle. `csbi` is
 		// a stack-allocated zeroed struct and we pass a valid mutable pointer to it.
@@ -900,7 +896,25 @@ mod win {
 		Ok(csbi)
 	}
 
-	pub(crate) fn vt() -> Result<(), Error> {
+	pub(crate) struct RestoreConsoleMode(HANDLE, u32, bool);
+	impl RestoreConsoleMode {
+		pub fn release(&mut self) {
+			self.2 = false;
+		}
+	}
+
+	impl Drop for RestoreConsoleMode {
+		fn drop(&mut self) {
+			if self.2 {
+				// SAFETY: .0 was populated with a console handle on construction
+				unsafe {
+					SetConsoleMode(self.0, self.1);
+				}
+			}
+		}
+	}
+
+	pub(crate) fn vt() -> Result<RestoreConsoleMode, Error> {
 		let stdout = console_handle()?;
 
 		let mut mode = 0;
@@ -909,17 +923,15 @@ mod win {
 			return Err(io::Error::last_os_error().into());
 		}
 
-		mode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
 		// SAFETY: `stdout` is a valid console handle, `mode` is a valid mode value.
-		if unsafe { SetConsoleMode(stdout, mode) } == FALSE {
+		if unsafe { SetConsoleMode(stdout, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) } == FALSE {
 			return Err(io::Error::last_os_error().into());
 		}
 
-		Ok(())
+		Ok(RestoreConsoleMode(stdout, mode, true))
 	}
 
 	// Ref https://docs.microsoft.com/en-us/windows/console/clearing-the-screen#example-2
-	#[cfg(feature = "windows-console")]
 	pub(crate) fn clear() -> Result<(), Error> {
 		let console = console_handle()?;
 		let csbi = buffer_info(console)?;
@@ -1041,170 +1053,9 @@ mod win {
 		Ok(())
 	}
 
-	// I hope someone searches for this one day and gets mad at me for making their life harder.
-	const ABRACADABRA_THRESHOLD: (u8, u8) = (0x0A, 0x00);
-
-	// proper way, requires manifesting
-	#[inline]
-	fn um_verify_version() -> bool {
-		// SAFETY: VerSetConditionMask is a pure function with no pointer arguments.
-		let condition_mask: u64 = unsafe {
-			VerSetConditionMask(
-				VerSetConditionMask(
-					VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL as u8),
-					VER_MINORVERSION,
-					VER_GREATER_EQUAL as u8,
-				),
-				VER_SERVICEPACKMAJOR,
-				VER_GREATER_EQUAL as u8,
-			)
-		};
-
-		let mut osvi = OSVERSIONINFOEXW {
-			dwMinorVersion: ABRACADABRA_THRESHOLD.1 as _,
-			dwMajorVersion: ABRACADABRA_THRESHOLD.0 as _,
-			wServicePackMajor: 0,
-			dwOSVersionInfoSize: size_of::<OSVERSIONINFOEXW>() as u32,
-			dwBuildNumber: 0,
-			dwPlatformId: 0,
-			szCSDVersion: [0; 128],
-			wServicePackMinor: 0,
-			wSuiteMask: 0,
-			wProductType: 0,
-			wReserved: 0,
-		};
-
-		// SAFETY: `osvi` is a properly initialised OSVERSIONINFOEXW with correct
-		// dwOSVersionInfoSize. The condition mask and type mask are valid constants.
-		let ret = unsafe {
-			VerifyVersionInfoW(
-				&mut osvi,
-				VER_MAJORVERSION | VER_MINORVERSION | VER_SERVICEPACKMAJOR,
-				condition_mask,
-			)
-		};
-
-		ret != FALSE
-	}
-
-	// querying the local netserver management api?
-	#[inline]
-	fn um_netserver() -> Result<bool, Error> {
-		// SAFETY: NetApiBufferAllocate/Free and NetServerGetInfo are Windows API
-		// calls. `buf` is allocated via NetApiBufferAllocate before use, read via
-		// ptr::read after a successful NetServerGetInfo, and always freed with
-		// NetApiBufferFree. All return codes are checked.
-		unsafe {
-			let mut buf = ptr::null_mut();
-			match NetApiBufferAllocate(
-				u32::try_from(size_of::<SERVER_INFO_101>()).unwrap(),
-				&mut buf,
-			) {
-				0 => {}
-				err => return Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			}
-
-			let ret = match NetServerGetInfo(ptr::null_mut(), 101, buf as _) {
-				0 => {
-					let info: SERVER_INFO_101 = ptr::read(buf as _);
-					let version = info.sv101_version_major | MAJOR_VERSION_MASK;
-
-					// IS it using the same magic version number? who the fuck knows. let's hope so.
-					Ok(info.sv101_platform_id == SV_PLATFORM_ID_NT
-						&& version > ABRACADABRA_THRESHOLD.0 as _)
-				}
-				err => Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			};
-
-			// always free, even if the netservergetinfo call fails
-			match NetApiBufferFree(buf) {
-				0 => {}
-				err => return Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			}
-
-			ret
-		}
-	}
-
-	// querying the local workstation management api?
-	#[inline]
-	fn um_workstation() -> Result<bool, Error> {
-		// SAFETY: NetApiBufferAllocate/Free and NetWkstaGetInfo are Windows API
-		// calls. `buf` is allocated via NetApiBufferAllocate before use, read via
-		// ptr::read after a successful NetWkstaGetInfo, and always freed with
-		// NetApiBufferFree. All return codes are checked.
-		unsafe {
-			let mut buf = ptr::null_mut();
-			match NetApiBufferAllocate(
-				u32::try_from(size_of::<WKSTA_INFO_100>()).unwrap(),
-				&mut buf,
-			) {
-				0 => {}
-				err => return Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			}
-
-			let ret = match NetWkstaGetInfo(ptr::null_mut(), 100, buf as _) {
-				0 => {
-					let info: WKSTA_INFO_100 = ptr::read(buf as _);
-
-					// IS it using the same magic version number? who the fuck knows. let's hope so.
-					Ok(info.wki100_platform_id == SV_PLATFORM_ID_NT
-						&& info.wki100_ver_major > ABRACADABRA_THRESHOLD.0 as _)
-				}
-				err => Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			};
-
-			// always free, even if the netservergetinfo call fails
-			match NetApiBufferFree(buf) {
-				0 => {}
-				err => return Err(io::Error::from_raw_os_error(i32::try_from(err).unwrap()).into()),
-			}
-
-			ret
-		}
-	}
-
-	// attempt to set the bit, then undo it
-	fn vt_attempt() -> Result<bool, Error> {
-		let stdout = console_handle()?;
-
-		let mut mode = 0;
-		// SAFETY: `stdout` is a valid console handle, `mode` is a valid mutable reference.
-		if unsafe { GetConsoleMode(stdout, &mut mode) } == FALSE {
-			return Err(io::Error::last_os_error().into());
-		}
-
-		let mut support = false;
-
-		let mut newmode = mode;
-		newmode |= ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-		// SAFETY: `stdout` is a valid console handle, `newmode` is a valid mode value.
-		if unsafe { SetConsoleMode(stdout, newmode) } != FALSE {
-			support = true;
-		}
-
-		// reset it to original value, whatever we do
-		// SAFETY: `stdout` is a valid console handle, restoring the original `mode` value.
-		unsafe { SetConsoleMode(stdout, mode) };
-
-		Ok(support)
-	}
-
 	#[inline]
 	pub(crate) fn is_windows_10() -> bool {
-		if um_verify_version() {
-			return true;
-		}
-
-		if um_netserver().unwrap_or(false) {
-			return true;
-		}
-
-		if um_workstation().unwrap_or(false) {
-			return true;
-		}
-
-		vt_attempt().unwrap_or(false)
+		vt().is_ok()
 	}
 }
 
@@ -1231,7 +1082,6 @@ mod win {
 		Ok(())
 	}
 
-	#[cfg(feature = "windows-console")]
 	pub(crate) fn clear() -> Result<(), Error> {
 		Ok(())
 	}

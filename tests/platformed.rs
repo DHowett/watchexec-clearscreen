@@ -77,10 +77,10 @@ fn vt_ris() {
 
 // TODO: test these under Win8? why don't they work
 //
-// #[test]
-// fn windows_console_clear() {
-// 	ClearScreen::WindowsConsoleClear.clear().unwrap();
-// }
+#[test]
+fn windows_console_clear() {
+	ClearScreen::WindowsConsoleClear.clear().unwrap();
+}
 //
 // #[test]
 // fn windows_console_blank() {
